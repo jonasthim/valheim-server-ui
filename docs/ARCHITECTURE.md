@@ -416,10 +416,13 @@ Every long-running or exclusive operation is a `Job`: `install`, `update`,
   `https://thunderstore.io/api/experimental/package/{owner}/{name}/`.
   Downloads: `https://thunderstore.io/package/download/{owner}/{name}/{version}/`.
   Set `User-Agent: valheim-server-ui/<version> (+https://github.com/jonasthim/valheim-server-ui)`.
-- **Dependency resolution**: BFS over `dependencies` (`owner-name-version` strings);
-  `denikson-BepInExPack_Valheim` is satisfied by the BepInEx install step, never
-  treated as a mod. Already-installed mods at ≥ required version are skipped;
-  lower versions are upgraded. A plan is computed first and shown in the job log
+- **Dependency resolution**: BFS over `dependencies` (`owner-name-version` strings,
+  where the version may carry a semver prerelease or build suffix such as
+  `2.6.0-beta.3`); `denikson-BepInExPack_Valheim` is satisfied by the BepInEx
+  install step, never treated as a mod. Versions compare with semver precedence
+  (a prerelease sorts below its release; build metadata is ignored).
+  Already-installed mods at ≥ required version are skipped; lower versions are
+  upgraded. A plan is computed first and shown in the job log
   before any download.
 - **Package extraction rules** (mirrors r2modman for Valheim). For each entry in the
   zip, after stripping a single top-level wrapper folder if every entry shares one:

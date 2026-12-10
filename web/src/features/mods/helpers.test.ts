@@ -4,7 +4,7 @@
 //   node --experimental-strip-types --test web/src/features/mods/helpers.test.ts
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { matchModConfigs } from './helpers.ts'
+import { matchModConfigs, parseDependency } from './helpers.ts'
 
 const mod = { owner: 'Azumatt', name: 'AzuAutoStore' }
 
@@ -24,4 +24,18 @@ test('an unrelated file does not match', () => {
 
 test('matching is case-insensitive', () => {
   assert.deepEqual(matchModConfigs(mod, [{ name: 'AZUMATT.AZUAUTOSTORE.YML' }]), ['AZUMATT.AZUAUTOSTORE.YML'])
+})
+
+test('parseDependency keeps prerelease versions whole (issue #9)', () => {
+  assert.deepEqual(parseDependency('ArgusMagnus-ServersideQoL-2.6.0-beta.3'), {
+    owner: 'ArgusMagnus',
+    name: 'ServersideQoL',
+    version: '2.6.0-beta.3',
+  })
+  assert.deepEqual(parseDependency('denikson-BepInExPack_Valheim-5.4.2202'), {
+    owner: 'denikson',
+    name: 'BepInExPack_Valheim',
+    version: '5.4.2202',
+  })
+  assert.deepEqual(parseDependency('Alice-Some-Name-1.0.0-rc-1'), { owner: 'Alice', name: 'Some-Name', version: '1.0.0-rc-1' })
 })
