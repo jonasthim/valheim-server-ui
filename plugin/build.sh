@@ -23,8 +23,20 @@ if [[ ! -f "$MANAGED/assembly_valheim.dll" ]]; then
   if [[ ! -x "$LIB/steamcmd/steamcmd.sh" ]]; then
     curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar -xz -C "$LIB/steamcmd"
   fi
-  "$LIB/steamcmd/steamcmd.sh" +@sSteamCmdForcePlatformType linux \
-    +force_install_dir "$LIB/server" +login anonymous +app_update 896660 validate +quit
+  # A fresh SteamCMD often fails its first app_update with "Missing
+  # configuration" (exit 8) while it is still bootstrapping; a retry succeeds.
+  for attempt in 1 2 3; do
+    if "$LIB/steamcmd/steamcmd.sh" +@sSteamCmdForcePlatformType linux \
+      +force_install_dir "$LIB/server" +login anonymous +app_update 896660 validate +quit; then
+      break
+    fi
+    if [[ $attempt -eq 3 ]]; then
+      echo "build.sh: SteamCMD failed to install app 896660 after $attempt attempts" >&2
+      exit 1
+    fi
+    echo "==> SteamCMD attempt $attempt failed; retrying"
+    sleep 5
+  done
   mkdir -p "$MANAGED"
   cp "$LIB/server/valheim_server_Data/Managed/"*.dll "$MANAGED/"
   # Only the assemblies are needed from here on; drop the 1 GB install.

@@ -1,6 +1,7 @@
 package mods
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"regexp"
@@ -10,11 +11,15 @@ import (
 	"github.com/jonasthim/valheim-server-ui/internal/domain"
 )
 
-// depPattern splits a Thunderstore dependency string "Owner-Name-Version"
-// into its parts. Thunderstore owner (team) names never contain hyphens;
-// package names occasionally do, so owner is anchored at the first segment
-// and version at the trailing dotted-numeric segment.
-var depPattern = regexp.MustCompile(`^([^-]+)-(.+)-(\d[\w.]*)$`)
+// depPattern splits a Thunderstore/Hexium dependency string
+// "Owner-Name-Version" into its parts. Owner (team) names never contain
+// hyphens, so owner is the first segment. The version is a dotted numeric
+// core with an optional semver prerelease ("-beta.3", which may itself
+// contain hyphens) and build ("+build.7") suffix. The name is matched
+// lazily, so the split falls at the first hyphen followed by a full
+// version: "Owner-Some-Name-1.0.0-rc-1" is name "Some-Name", version
+// "1.0.0-rc-1".
+var depPattern = regexp.MustCompile(`^([^-]+)-(.+?)-(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\+[0-9A-Za-z.-]+)?)$`)
 
 // parseDependency splits "Owner-Name-Version" as used in a package version's
 // dependencies array.
@@ -26,18 +31,46 @@ func parseDependency(dep string) (owner, name, version string, err error) {
 	return m[1], m[2], m[3], nil
 }
 
-// compareVersions compares two dot-separated, mostly-numeric version
-// strings part by part (ARCHITECTURE.md §12: "semver-ish compare by numeric
-// dot parts"). Returns <0 if a<b, 0 if equal, >0 if a>b. Non-numeric parts
-// compare as 0 (so "1.0.0-rc" and "1.0.0" compare equal on their numeric
-// prefix); this is a deliberately simple ordering, not full semver.
+// compareVersions orders two versions with semver precedence
+// (ARCHITECTURE.md §12, "Dependency resolution"). The dotted core compares part by part numerically,
+// missing parts counting as 0 ("1.2" equals "1.2.0") and non-numeric parts
+// by their numeric prefix. On an equal core, a version without a prerelease
+// is greater than one with ("2.6.0" > "2.6.0-beta.3"), and two prereleases
+// compare identifier by identifier (semver §11). Build metadata ("+...") is
+// ignored. Returns <0 if a<b, 0 if equal, >0 if a>b.
 func compareVersions(a, b string) int {
+	coreA, preA := splitVersion(a)
+	coreB, preB := splitVersion(b)
+	if c := compareCore(coreA, coreB); c != 0 {
+		return c
+	}
+	switch {
+	case preA == "" && preB == "":
+		return 0
+	case preA == "":
+		return 1
+	case preB == "":
+		return -1
+	}
+	return comparePrerelease(preA, preB)
+}
+
+// splitVersion drops build metadata and splits the rest at the first hyphen
+// into the dotted core and the prerelease.
+func splitVersion(v string) (core, pre string) {
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		v = v[:i]
+	}
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		return v[:i], v[i+1:]
+	}
+	return v, ""
+}
+
+func compareCore(a, b string) int {
 	pa := strings.Split(a, ".")
 	pb := strings.Split(b, ".")
-	n := len(pa)
-	if len(pb) > n {
-		n = len(pb)
-	}
+	n := max(len(pa), len(pb))
 	for i := 0; i < n; i++ {
 		var va, vb int
 		if i < len(pa) {
@@ -54,6 +87,33 @@ func compareVersions(a, b string) int {
 		}
 	}
 	return 0
+}
+
+// comparePrerelease compares dot-separated prerelease identifiers: numeric
+// ones numerically, numeric below alphanumeric, alphanumeric ones in ASCII
+// order; when all shared identifiers are equal the longer list is greater.
+func comparePrerelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		na, errA := strconv.Atoi(pa[i])
+		nb, errB := strconv.Atoi(pb[i])
+		var c int
+		switch {
+		case errA == nil && errB == nil:
+			c = cmp.Compare(na, nb)
+		case errA == nil:
+			c = -1
+		case errB == nil:
+			c = 1
+		default:
+			c = strings.Compare(pa[i], pb[i])
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(pa), len(pb))
 }
 
 func numericPrefix(s string) int {

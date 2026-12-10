@@ -1,13 +1,18 @@
 // Small pure helpers shared by the mods components.
 import type { ConfigEntry, Mod } from '../../api/types'
 
-/** Thunderstore dependency strings look like `Owner-Name-1.2.3`; owner and
- * name never contain hyphens (Thunderstore package name rules), so the first
- * and last segments are unambiguous. */
+/** Dependency strings look like `Owner-Name-1.2.3`, optionally with a semver
+ * prerelease/build suffix (`Owner-Name-2.6.0-beta.3`). Owner names never
+ * contain hyphens; the split falls at the first hyphen followed by a full
+ * version, so hyphenated names and prerelease suffixes both survive. Mirrors
+ * `depPattern` in internal/mods/resolver.go. */
+const DEP_PATTERN = /^([^-]+)-(.+?)-(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\+[0-9A-Za-z.-]+)?)$/
+
 export function parseDependency(dep: string): { owner: string; name: string; version: string } {
+  const m = DEP_PATTERN.exec(dep)
+  if (m) return { owner: m[1], name: m[2], version: m[3] }
   const parts = dep.split('-')
-  if (parts.length < 3) return { owner: parts[0] ?? dep, name: parts[1] ?? '', version: parts[2] ?? '' }
-  return { owner: parts[0], name: parts.slice(1, -1).join('-'), version: parts[parts.length - 1] }
+  return { owner: parts[0] ?? dep, name: parts.slice(1).join('-'), version: '' }
 }
 
 /** Find an installed mod matching a Thunderstore package's owner/name. */

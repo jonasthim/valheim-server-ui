@@ -416,10 +416,13 @@ Every long-running or exclusive operation is a `Job`: `install`, `update`,
   `https://thunderstore.io/api/experimental/package/{owner}/{name}/`.
   Downloads: `https://thunderstore.io/package/download/{owner}/{name}/{version}/`.
   Set `User-Agent: valheim-server-ui/<version> (+https://github.com/jonasthim/valheim-server-ui)`.
-- **Dependency resolution**: BFS over `dependencies` (`owner-name-version` strings);
-  `denikson-BepInExPack_Valheim` is satisfied by the BepInEx install step, never
-  treated as a mod. Already-installed mods at ≥ required version are skipped;
-  lower versions are upgraded. A plan is computed first and shown in the job log
+- **Dependency resolution**: BFS over `dependencies` (`owner-name-version` strings,
+  where the version may carry a semver prerelease or build suffix such as
+  `2.6.0-beta.3`); `denikson-BepInExPack_Valheim` is satisfied by the BepInEx
+  install step, never treated as a mod. Versions compare with semver precedence
+  (a prerelease sorts below its release; build metadata is ignored).
+  Already-installed mods at ≥ required version are skipped; lower versions are
+  upgraded. A plan is computed first and shown in the job log
   before any download.
 - **Package extraction rules** (mirrors r2modman for Valheim). For each entry in the
   zip, after stripping a single top-level wrapper folder if every entry shares one:
@@ -918,10 +921,12 @@ therefore reconstructs it (`plugin/ValheimUI.Agent/Exploration.cs`):
   with the status snapshot) reveals a disc of the game's own explore radius
   (100 m) on a 1024² grid over the same ±10 500 m square as the map image;
 - the shared map of every cartography table in the world is imported: the
-  table's `data` ZDO field is a gzip'd `ZPackage` (version, texture size, one
-  bool per 12 m map pixel, then pins, which are ignored). This brings in what
+  table's `data` ZDO field is a gzip'd `ZPackage` (version, length-prefixed
+  explored-map byte array, then pins from version 2). The square array's length
+  determines the texture size (2048² by default, with 12 m pixels). This brings in what
   players explored before the agent existed, as long as someone wrote their
-  map to a table. A table is re-read when its data changes;
+  map to a table. A table is re-read when its data changes; failed imports are
+  logged and retried without changing the existing exploration or pins;
 - the same table data carries, from format version 2, the pins the writers
   shared: owner id, name, position, `PinType`, checked flag and (version 3)
   author. `Exploration` keeps the pin list per table (a rewrite replaces
