@@ -17,16 +17,13 @@ func TestThunderstore_RefreshWritesCache(t *testing.T) {
 		t.Fatal("expected IndexUpdatedAt to be set after Refresh")
 	}
 	if _, err := os.Stat(ts.indexPath()); err != nil {
-		t.Errorf("expected cached index.json: %v", err)
-	}
-	if _, err := os.Stat(ts.tsPath()); err != nil {
-		t.Errorf("expected cached index.ts: %v", err)
+		t.Errorf("expected cached index.sqlite: %v", err)
 	}
 
 	// A fresh client pointed at the same cache dir should load it without
 	// hitting the network.
 	reloaded := newThunderstoreClient(nil, filepath.Dir(filepath.Dir(ts.cacheDir)), func() time.Duration { return time.Hour }, "test-agent", nil)
-	if _, ok := reloaded.LatestVersion("Alice", "CoreLib"); !ok {
+	if _, ok := reloaded.LatestVersion(t.Context(), "Alice", "CoreLib"); !ok {
 		t.Error("expected reloaded client to have loaded the cached index")
 	}
 }
@@ -51,7 +48,7 @@ func TestThunderstore_PackageAndLatestVersion(t *testing.T) {
 		t.Errorf("expected package_not_found, got %v", de.Code)
 	}
 
-	v, ok := ts.LatestVersion("denikson", "BepInExPack_Valheim")
+	v, ok := ts.LatestVersion(t.Context(), "denikson", "BepInExPack_Valheim")
 	if !ok || v != "5.4.2202" {
 		t.Errorf("expected bepinex latest version 5.4.2202, got %q ok=%v", v, ok)
 	}

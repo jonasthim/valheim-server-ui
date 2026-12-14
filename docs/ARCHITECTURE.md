@@ -64,7 +64,7 @@ All paths below are relative to `data_dir` (default `/var/lib/valheim`), owned b
 ├── manager.db                      SQLite database (WAL mode)
 ├── steamcmd/                       SteamCMD install (steamcmd.sh, linux32/...)
 ├── cache/
-│   └── registries/<id>/index.json  cached package index per registry (+ index.ts)
+│   └── registries/<id>/index.sqlite  cached package index per registry (separate from app DB)
 │       registries/<id>/pkgs/<owner>-<name>-<ver>.zip   downloaded packages
 ├── jobs/<job-id>.log               job output logs
 └── instances/<id>/
@@ -408,11 +408,15 @@ Every long-running or exclusive operation is a `Job`: `install`, `update`,
   BepInEx is always installed from the default registry. The description below is the
   Thunderstore registry; Hexium behaves identically with its own index URL and CDN.
 - **Thunderstore client**: `GET https://thunderstore.io/c/valheim/api/v1/package/`
-  (≈12 MB, ≈10.5k packages) cached on disk, refreshed every
-  `settings.thunderstore.index_refresh_hours` (default 6) or on demand. Search is
-  in-memory: case-insensitive substring on `full_name`/`name`/`owner`/latest
-  description, filters `category`, excludes deprecated by default, sorts
-  `rating|downloads|updated|name`, paged 50. Package detail may additionally call
+  is streamed one package at a time into a per-registry SQLite cache on disk,
+  refreshed every `settings.thunderstore.index_refresh_hours` (default 6) or on
+  demand. An unsuccessful refresh leaves the previous SQLite snapshot available.
+  Legacy `index.json` and `index.ts` files are ignored and may be deleted; after an
+  upgrade, the catalog is empty until the first successful refresh. Search queries
+  the cache without loading version histories: case-insensitive substring
+  on `full_name`/`name`/`owner`/latest description, filters `category`, excludes
+  deprecated by default, sorts `rating|downloads|updated|name`, paged 50. Package
+  detail may additionally call
   `https://thunderstore.io/api/experimental/package/{owner}/{name}/`.
   Downloads: `https://thunderstore.io/package/download/{owner}/{name}/{version}/`.
   Set `User-Agent: valheim-server-ui/<version> (+https://github.com/jonasthim/valheim-server-ui)`.

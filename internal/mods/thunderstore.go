@@ -7,7 +7,7 @@ package mods
 import (
 	"compress/gzip"
 	"context"
-	"encoding/json"
+
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+
 	"strings"
 	"sync"
 	"time"
@@ -77,17 +77,6 @@ type rawPackage struct {
 	Versions       []rawVersion `json:"versions"`
 }
 
-// indexEntry wraps one rawPackage with precomputed, lower-cased search
-// fields so Search never re-lowercases on every query.
-type indexEntry struct {
-	raw            rawPackage
-	fullNameLower  string
-	nameLower      string
-	ownerLower     string
-	descLower      string
-	totalDownloads int64
-}
-
 // Thunderstore is a cached client for one Thunderstore-compatible package
 // registry (Thunderstore or Hexium; both expose the identical v1 package
 // API). All network access goes through the injected *http.Client so tests
@@ -105,11 +94,10 @@ type Thunderstore struct {
 	userAgent string
 	log       *slog.Logger
 
-	mu         sync.RWMutex
-	entries    []*indexEntry
-	byFullName map[string]*indexEntry
-	categories []string
-	updatedAt  time.Time
+	mu        sync.RWMutex
+	updatedAt time.Time
+
+	refreshMu sync.Mutex
 
 	retryMu     sync.Mutex
 	nextAttempt time.Time
@@ -119,7 +107,7 @@ type Thunderstore struct {
 // fetching from indexURL and only ever downloading packages from
 // downloadHosts (host-suffix match; required because Hexium serves zips from
 // cdn.hexium.gg, not its index host). It loads any cached index from disk
-// (<cacheDir>/registries/<id>/index.json + index.ts). A missing or corrupt
+// (<cacheDir>/registries/<id>/index.sqlite). A missing or corrupt
 // cache is not an error: the client starts empty and Refresh (called by the
 // caller's background loop, see Run) populates it. refresh reports the
 // desired refresh interval (e.g. from settings.thunderstore.index_refresh_hours)
@@ -144,14 +132,13 @@ func NewThunderstore(id, name, indexURL string, downloadHosts []string, httpClie
 		refresh:       refresh,
 		userAgent:     userAgent,
 		log:           log,
-		byFullName:    map[string]*indexEntry{},
 	}
 	// Thunderstore is the only registry whose download URLs follow a
 	// well-known format; Hexium always supplies download_url in the index.
 	if id == domain.RegistryThunderstoreID {
 		t.downloadFmt = downloadURLFormat
 	}
-	if err := t.loadCache(); err != nil {
+	if err := t.loadCache(context.Background()); err != nil {
 		log.Warn("registry: load cache", "registry", id, "err", err)
 	}
 	return t
@@ -166,49 +153,22 @@ func (t *Thunderstore) Name() string { return t.name }
 // IndexURL returns the v1 package index URL this client fetches.
 func (t *Thunderstore) IndexURL() string { return t.indexURL }
 
-func (t *Thunderstore) indexPath() string { return filepath.Join(t.cacheDir, "index.json") }
-func (t *Thunderstore) tsPath() string    { return filepath.Join(t.cacheDir, "index.ts") }
+func (t *Thunderstore) indexPath() string { return filepath.Join(t.cacheDir, "index.sqlite") }
 func (t *Thunderstore) pkgsDir() string   { return filepath.Join(t.cacheDir, "pkgs") }
 
-// loadCache reads a previously cached index from disk, if any.
-func (t *Thunderstore) loadCache() error {
-	data, err := os.ReadFile(t.indexPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+// Refresh streams the index into a new database. Readers continue to use the
+// previous cache until the replacement has been validated and committed.
+func (t *Thunderstore) Refresh(ctx context.Context) (err error) {
+	t.refreshMu.Lock()
+	defer t.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			t.recordFailure()
 		}
-		return fmt.Errorf("read cached index: %w", err)
-	}
-	var raws []rawPackage
-	if err := json.Unmarshal(data, &raws); err != nil {
-		return fmt.Errorf("parse cached index: %w", err)
-	}
-	updatedAt := t.readCachedTimestamp()
-	if updatedAt.IsZero() {
-		if fi, statErr := os.Stat(t.indexPath()); statErr == nil {
-			updatedAt = fi.ModTime().UTC()
-		}
-	}
-	t.setIndex(raws, updatedAt)
-	return nil
-}
-
-func (t *Thunderstore) readCachedTimestamp() time.Time {
-	data, err := os.ReadFile(t.tsPath())
-	if err != nil {
-		return time.Time{}
-	}
-	ts, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data)))
-	if err != nil {
-		return time.Time{}
-	}
-	return ts.UTC()
-}
-
-// Refresh downloads the index, validates it, atomically replaces the on-disk
-// cache and rebuilds the in-memory index. Safe to call concurrently with
-// Search/Package/etc (which read a consistent snapshot).
-func (t *Thunderstore) Refresh(ctx context.Context) error {
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.indexURL, nil)
 	if err != nil {
 		return fmt.Errorf("%s: build request: %w", t.id, err)
@@ -218,13 +178,11 @@ func (t *Thunderstore) Refresh(ctx context.Context) error {
 
 	resp, err := t.http.Do(req)
 	if err != nil {
-		t.recordFailure()
 		return domain.Wrap(domain.CodeUpstreamError, "fetch thunderstore index", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		t.recordFailure()
 		return domain.Ef(domain.CodeUpstreamError, "thunderstore index request failed: %s", resp.Status)
 	}
 
@@ -232,49 +190,20 @@ func (t *Thunderstore) Refresh(ctx context.Context) error {
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 		gz, err := gzip.NewReader(resp.Body)
 		if err != nil {
-			t.recordFailure()
 			return domain.Wrap(domain.CodeUpstreamError, "decompress thunderstore index", err)
 		}
 		defer func() { _ = gz.Close() }()
 		body = gz
 	}
 
-	// Cap the (decompressed) index so a hostile or compromised mirror — the
-	// registry indexURL is operator-configurable — cannot OOM the manager with
-	// a huge body or a gzip bomb. The real index is tens of MB.
-	limited := io.LimitReader(body, maxIndexBytes+1)
-	data, err := io.ReadAll(limited)
+	count, err := t.replaceIndex(ctx, body, time.Now().UTC())
 	if err != nil {
-		t.recordFailure()
-		return domain.Wrap(domain.CodeUpstreamError, "read thunderstore index", err)
+		return err
 	}
-	if int64(len(data)) > maxIndexBytes {
-		t.recordFailure()
-		return domain.Ef(domain.CodeUpstreamError, "thunderstore index exceeds %d bytes", maxIndexBytes)
-	}
-
-	var raws []rawPackage
-	if err := json.Unmarshal(data, &raws); err != nil {
-		t.recordFailure()
-		return domain.Wrap(domain.CodeUpstreamError, "parse thunderstore index", err)
-	}
-
-	if err := os.MkdirAll(t.cacheDir, 0o750); err != nil {
-		return fmt.Errorf("thunderstore: create cache dir: %w", err)
-	}
-	if err := writeFileAtomic(t.indexPath(), data, 0o640); err != nil {
-		return fmt.Errorf("thunderstore: write cache: %w", err)
-	}
-	now := time.Now().UTC()
-	if err := writeFileAtomic(t.tsPath(), []byte(now.Format(time.RFC3339)), 0o640); err != nil {
-		return fmt.Errorf("thunderstore: write cache timestamp: %w", err)
-	}
-
-	t.setIndex(raws, now)
 	t.retryMu.Lock()
 	t.nextAttempt = time.Time{}
 	t.retryMu.Unlock()
-	t.log.Info("registry: index refreshed", "registry", t.id, "packages", len(raws))
+	t.log.Info("registry: index refreshed", "registry", t.id, "packages", count)
 	return nil
 }
 
@@ -282,46 +211,6 @@ func (t *Thunderstore) recordFailure() {
 	t.retryMu.Lock()
 	t.nextAttempt = time.Now().Add(minRetryInterval)
 	t.retryMu.Unlock()
-}
-
-// setIndex rebuilds the in-memory index from raw package entries.
-func (t *Thunderstore) setIndex(raws []rawPackage, updatedAt time.Time) {
-	entries := make([]*indexEntry, 0, len(raws))
-	byFullName := make(map[string]*indexEntry, len(raws))
-	catSet := map[string]struct{}{}
-	for i := range raws {
-		raw := raws[i]
-		e := &indexEntry{
-			raw:           raw,
-			fullNameLower: strings.ToLower(raw.FullName),
-			nameLower:     strings.ToLower(raw.Name),
-			ownerLower:    strings.ToLower(raw.Owner),
-		}
-		if len(raw.Versions) > 0 {
-			e.descLower = strings.ToLower(raw.Versions[0].Description)
-		}
-		for _, v := range raw.Versions {
-			e.totalDownloads += v.Downloads
-		}
-		for _, c := range raw.Categories {
-			catSet[c] = struct{}{}
-		}
-		entries = append(entries, e)
-		byFullName[strings.ToLower(raw.FullName)] = e
-		byFullName[strings.ToLower(raw.Owner+"-"+raw.Name)] = e
-	}
-	categories := make([]string, 0, len(catSet))
-	for c := range catSet {
-		categories = append(categories, c)
-	}
-	sort.Strings(categories)
-
-	t.mu.Lock()
-	t.entries = entries
-	t.byFullName = byFullName
-	t.categories = categories
-	t.updatedAt = updatedAt
-	t.mu.Unlock()
 }
 
 // Run refreshes the index once immediately if the cache is missing or stale,
@@ -371,215 +260,6 @@ func (t *Thunderstore) IndexUpdatedAt() time.Time {
 	return t.updatedAt
 }
 
-// Categories returns every distinct category across the index, sorted.
-func (t *Thunderstore) Categories(_ context.Context) ([]string, error) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	out := make([]string, len(t.categories))
-	copy(out, t.categories)
-	return out, nil
-}
-
-// Search implements the in-memory search described in ARCHITECTURE.md §12.
-func (t *Thunderstore) Search(_ context.Context, q domain.PackageSearch) (*domain.PackageSearchResult, error) {
-	t.mu.RLock()
-	entries := t.entries
-	updatedAt := t.updatedAt
-	t.mu.RUnlock()
-
-	query := strings.ToLower(strings.TrimSpace(q.Query))
-	category := q.Category
-
-	matched := make([]*indexEntry, 0, len(entries))
-	for _, e := range entries {
-		if !q.IncludeDeprecated && e.raw.IsDeprecated {
-			continue
-		}
-		if category != "" && !containsFold(e.raw.Categories, category) {
-			continue
-		}
-		if query != "" &&
-			!strings.Contains(e.fullNameLower, query) &&
-			!strings.Contains(e.nameLower, query) &&
-			!strings.Contains(e.ownerLower, query) &&
-			!strings.Contains(e.descLower, query) {
-			continue
-		}
-		matched = append(matched, e)
-	}
-
-	sortEntries(matched, q.Sort)
-
-	page := q.Page
-	if page < 1 {
-		page = 1
-	}
-	pageSize := q.PageSize
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-	if pageSize > maxPageSize {
-		pageSize = maxPageSize
-	}
-
-	total := len(matched)
-	if page > maxPage {
-		page = maxPage
-	}
-	start := (page - 1) * pageSize
-	if start < 0 || start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-
-	out := make([]domain.PackageSummary, 0, end-start)
-	for _, e := range matched[start:end] {
-		out = append(out, summaryFrom(e))
-	}
-
-	return &domain.PackageSearchResult{
-		Packages:       out,
-		Total:          total,
-		Page:           page,
-		PageSize:       pageSize,
-		IndexUpdatedAt: updatedAt,
-	}, nil
-}
-
-func containsFold(list []string, v string) bool {
-	for _, x := range list {
-		if strings.EqualFold(x, v) {
-			return true
-		}
-	}
-	return false
-}
-
-func sortEntries(entries []*indexEntry, sortBy string) {
-	less := func(i, j int) bool {
-		a, b := entries[i], entries[j]
-		switch sortBy {
-		case "downloads":
-			if a.totalDownloads != b.totalDownloads {
-				return a.totalDownloads > b.totalDownloads
-			}
-		case "updated":
-			if !a.raw.DateUpdated.Equal(b.raw.DateUpdated) {
-				return a.raw.DateUpdated.After(b.raw.DateUpdated)
-			}
-		case "name":
-			if a.nameLower != b.nameLower {
-				return a.nameLower < b.nameLower
-			}
-		default: // "rating"
-			if a.raw.RatingScore != b.raw.RatingScore {
-				return a.raw.RatingScore > b.raw.RatingScore
-			}
-		}
-		// Stable, deterministic tiebreaker.
-		return a.fullNameLower < b.fullNameLower
-	}
-	sort.SliceStable(entries, less)
-}
-
-func summaryFrom(e *indexEntry) domain.PackageSummary {
-	var desc, icon string
-	if len(e.raw.Versions) > 0 {
-		desc = e.raw.Versions[0].Description
-		icon = e.raw.Versions[0].Icon
-	}
-	latest := ""
-	if len(e.raw.Versions) > 0 {
-		latest = e.raw.Versions[0].VersionNumber
-	}
-	return domain.PackageSummary{
-		Owner:          e.raw.Owner,
-		Name:           e.raw.Name,
-		FullName:       e.raw.FullName,
-		Description:    desc,
-		IconURL:        icon,
-		PackageURL:     e.raw.PackageURL,
-		LatestVersion:  latest,
-		RatingScore:    e.raw.RatingScore,
-		TotalDownloads: e.totalDownloads,
-		IsDeprecated:   e.raw.IsDeprecated,
-		IsPinned:       e.raw.IsPinned,
-		Categories:     append([]string{}, e.raw.Categories...),
-		DateUpdated:    e.raw.DateUpdated,
-	}
-}
-
-func packageFrom(e *indexEntry) *domain.Package {
-	summary := summaryFrom(e)
-	versions := make([]domain.PackageVersion, 0, len(e.raw.Versions))
-	var website string
-	for i, v := range e.raw.Versions {
-		if i == 0 {
-			website = v.WebsiteURL
-		}
-		versions = append(versions, domain.PackageVersion{
-			Version:      v.VersionNumber,
-			Description:  v.Description,
-			DownloadURL:  v.DownloadURL,
-			Dependencies: append([]string(nil), v.Dependencies...),
-			Downloads:    v.Downloads,
-			FileSize:     v.FileSize,
-			DateCreated:  v.DateCreated,
-		})
-	}
-	return &domain.Package{
-		PackageSummary: summary,
-		WebsiteURL:     website,
-		Versions:       versions,
-	}
-}
-
-// lookup finds an index entry by owner/name (case-insensitive).
-func (t *Thunderstore) lookup(owner, name string) (*indexEntry, bool) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	e, ok := t.byFullName[strings.ToLower(owner+"-"+name)]
-	return e, ok
-}
-
-// Package returns the full detail (all versions) for owner/name.
-func (t *Thunderstore) Package(_ context.Context, owner, name string) (*domain.Package, error) {
-	e, ok := t.lookup(owner, name)
-	if !ok {
-		return nil, domain.Ef(domain.CodePackageNotFound, "package %s-%s not found", owner, name)
-	}
-	return packageFrom(e), nil
-}
-
-// LatestVersion returns the newest version number for owner-name, or "" if
-// the package is not in the index.
-func (t *Thunderstore) LatestVersion(owner, name string) (string, bool) {
-	e, ok := t.lookup(owner, name)
-	if !ok || len(e.raw.Versions) == 0 {
-		return "", false
-	}
-	return e.raw.Versions[0].VersionNumber, true
-}
-
-// versionEntry returns the dependency list and download URL for one specific
-// version of owner-name (used by the resolver, which must respect a pinned
-// dependency version rather than always the latest).
-func (t *Thunderstore) versionEntry(owner, name, version string) (rawVersion, bool) {
-	e, ok := t.lookup(owner, name)
-	if !ok {
-		return rawVersion{}, false
-	}
-	for _, v := range e.raw.Versions {
-		if v.VersionNumber == version {
-			return v, true
-		}
-	}
-	return rawVersion{}, false
-}
-
 // Download fetches (or reuses a cached copy of) owner/name@version's zip and
 // returns its path on disk.
 func (t *Thunderstore) Download(ctx context.Context, owner, name, version string) (string, error) {
@@ -608,7 +288,11 @@ func (t *Thunderstore) Download(ctx context.Context, owner, name, version string
 		url = fmt.Sprintf(t.downloadFmt, owner, name, version)
 	}
 	var expectedSize int64
-	if v, ok := t.versionEntry(owner, name, version); ok {
+	v, ok, err := t.versionEntry(ctx, owner, name, version)
+	if err != nil {
+		return "", err
+	}
+	if ok {
 		if v.DownloadURL != "" {
 			url = v.DownloadURL
 		}

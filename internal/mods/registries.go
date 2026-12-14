@@ -68,9 +68,9 @@ func (r *Registries) List() []domain.Registry {
 // LatestAcross returns the newest version of owner-name across every
 // registry, and the registry that holds it. Ties go to the earlier registry
 // (Thunderstore before Hexium). Reports false when no registry has it.
-func (r *Registries) LatestAcross(owner, name string) (version string, reg *Thunderstore, ok bool) {
+func (r *Registries) LatestAcross(ctx context.Context, owner, name string) (version string, reg *Thunderstore, ok bool) {
 	for _, c := range r.order {
-		v, has := c.LatestVersion(owner, name)
+		v, has := c.LatestVersion(ctx, owner, name)
 		if !has {
 			continue
 		}
@@ -83,9 +83,11 @@ func (r *Registries) LatestAcross(owner, name string) (version string, reg *Thun
 
 // FindVersion returns the first registry that has exactly this
 // owner-name-version, or false if none does.
-func (r *Registries) FindVersion(owner, name, version string) (*Thunderstore, bool) {
+func (r *Registries) FindVersion(ctx context.Context, owner, name, version string) (*Thunderstore, bool) {
 	for _, c := range r.order {
-		if _, ok := c.versionEntry(owner, name, version); ok {
+		if _, ok, err := c.versionEntry(ctx, owner, name, version); err != nil {
+			c.log.Warn("registry: find version", "registry", c.id, "err", err)
+		} else if ok {
 			return c, true
 		}
 	}

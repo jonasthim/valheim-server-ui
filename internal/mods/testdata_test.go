@@ -224,7 +224,7 @@ func (ts *testThunderstoreServer) client() *http.Client {
 
 // newMiniThunderstore builds a *Thunderstore backed by a testThunderstoreServer
 // preloaded with miniIndex() and the three corresponding zips, refreshed once
-// so the in-memory index is populated.
+// so the on-disk index is populated.
 func newMiniThunderstore(t *testing.T) (*Thunderstore, *testThunderstoreServer) {
 	t.Helper()
 	srv := newTestThunderstoreServer(t, miniIndex())

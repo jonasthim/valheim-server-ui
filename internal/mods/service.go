@@ -93,14 +93,14 @@ func (s *Service) Overview(ctx context.Context, instanceID string) (*domain.Mods
 	for _, r := range rows {
 		latest := ""
 		if r.Source != domain.ModSourceManual {
-			if v, _, ok := s.regs.LatestAcross(r.Owner, r.Name); ok {
+			if v, _, ok := s.regs.LatestAcross(ctx, r.Owner, r.Name); ok {
 				latest = v
 			}
 		}
 		mods = append(mods, r.toDomain(latest))
 	}
 	return &domain.ModsOverview{
-		BepInEx:        bepinexStatus(inst.Paths, inst.Config.BepInExEnabled, s.regs.Default()),
+		BepInEx:        bepinexStatus(ctx, inst.Paths, inst.Config.BepInExEnabled, s.regs.Default()),
 		Mods:           mods,
 		PendingRestart: inst.Status.PendingRestart,
 	}, nil
@@ -128,7 +128,7 @@ func (s *Service) installBepInEx(ctx context.Context, log *jobs.Logger, instance
 	if reg == nil {
 		return domain.E(domain.CodePackageNotFound, "no package registry is configured")
 	}
-	version, ok := reg.LatestVersion(domain.BepInExOwner, domain.BepInExName)
+	version, ok := reg.LatestVersion(ctx, domain.BepInExOwner, domain.BepInExName)
 	if !ok {
 		return domain.E(domain.CodePackageNotFound, "bepinex package not found in the thunderstore index")
 	}
@@ -650,7 +650,7 @@ func (s *Service) SetEnabled(ctx context.Context, instanceID string, modID int64
 
 	latest := ""
 	if row.Source != domain.ModSourceManual {
-		if v, _, ok := s.regs.LatestAcross(row.Owner, row.Name); ok {
+		if v, _, ok := s.regs.LatestAcross(ctx, row.Owner, row.Name); ok {
 			latest = v
 		}
 	}
@@ -700,13 +700,13 @@ func (s *Service) runUpdate(ctx context.Context, log *jobs.Logger, instanceID st
 	var reg *Thunderstore
 	target := version
 	if version != "" {
-		r, ok := s.regs.FindVersion(row.Owner, row.Name, version)
+		r, ok := s.regs.FindVersion(ctx, row.Owner, row.Name, version)
 		if !ok {
 			return domain.Ef(domain.CodePackageNotFound, "%s-%s version %s not found in any registry", row.Owner, row.Name, version)
 		}
 		reg = r
 	} else {
-		v, r, ok := s.regs.LatestAcross(row.Owner, row.Name)
+		v, r, ok := s.regs.LatestAcross(ctx, row.Owner, row.Name)
 		if !ok {
 			return domain.Ef(domain.CodePackageNotFound, "%s-%s not found in any registry", row.Owner, row.Name)
 		}

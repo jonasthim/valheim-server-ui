@@ -64,7 +64,7 @@ func writePackInfo(paths domain.InstancePaths, pi packInfo) error {
 
 // bepinexStatus composes the ModsOverview.BepInEx block. reg is the registry
 // BepInEx is fetched from (the default), or nil when none is configured.
-func bepinexStatus(paths domain.InstancePaths, cfgEnabled bool, reg *Thunderstore) domain.BepInExStatus {
+func bepinexStatus(ctx context.Context, paths domain.InstancePaths, cfgEnabled bool, reg *Thunderstore) domain.BepInExStatus {
 	st := domain.BepInExStatus{
 		Installed: bepinexInstalled(paths),
 		Enabled:   cfgEnabled,
@@ -73,7 +73,7 @@ func bepinexStatus(paths domain.InstancePaths, cfgEnabled bool, reg *Thunderstor
 		st.Version = pi.Version
 	}
 	if reg != nil {
-		if latest, ok := reg.LatestVersion(domain.BepInExOwner, domain.BepInExName); ok {
+		if latest, ok := reg.LatestVersion(ctx, domain.BepInExOwner, domain.BepInExName); ok {
 			st.LatestVersion = latest
 		}
 	}
